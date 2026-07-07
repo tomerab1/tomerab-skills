@@ -200,19 +200,32 @@ Ships two helper agents — `pr-server-tester` and `pr-ios-tester`. Requires the
 
 ### rn-devtools
 
-Chrome-DevTools-style **Console + Network** (plus live `eval`) for a running
-React Native / Hermes app on the iOS Simulator, driven from the terminal:
+Chrome-DevTools-style debugging for a running React Native / Hermes app on the
+iOS Simulator, driven entirely from the terminal — a background connector holds
+Metro's single CDP session and the CLI drives it:
 
 1. Attaches to Metro's built-in CDP inspector proxy (`localhost:8081`) — no
    proxy, cert, or Flipper needed
-2. Streams `console.*` / exceptions and full network requests
-   (method/status/timing/size, optional bodies) into queryable JSONL buffers
-3. Filterable queries (`console --level error`, `net --failed --since 2m`), a
-   `wait --match` trigger that fires when a matching request lands, and `eval`
-   to run JS in the app's context
+2. **Console + Network** — streams `console.*` / exceptions and full network
+   requests (method/status/timing/size, optional bodies) into queryable JSONL
+   buffers (`console --level error`, `net --failed --since 2m`, `wait --match`)
+3. **WebSocket / socket.io tap** — injects a self-upgrading shim that captures
+   frames in real time (via a Runtime binding), *adopts* sockets opened before
+   the tap, and decodes engine.io/socket.io in a live `sock watch` view
+4. **eval + inspect** — run JS in global scope, drill into a live object
+   (`inspect "<expr>"`, via `getProperties`), or find live instances
+5. **Debugger** — pause-on-exception, source-line breakpoints & logpoints
+   (sourcemap-resolved), stepping, and `dbg eval --frame N` for **module/local
+   scope** eval that global `eval` can't reach
+6. **CPU profiling** → `.cpuprofile` (speedscope / Chrome), plus a raw `cdp`
+   passthrough and a `probe` that reports which CDP domains the build supports
+7. **Session hand-off** — `pause` detaches to free the session for RN DevTools /
+   `chrome://inspect`, `resume` reclaims it
 
-Zero dependencies (Node 22 built-in `WebSocket`/`fetch`). The connector is a
-single client — don't run React Native DevTools at the same time.
+Zero dependencies (Node 22 built-in `WebSocket`/`fetch`), organized under
+`lib/`. The connector is a single CDP client — use `pause`/`resume` to share the
+session with graphical DevTools. CDP support varies by RN build; `probe` reports
+the truth for the target at hand.
 
 ### whatsapp-kg
 
