@@ -300,7 +300,8 @@ const HELP = `rn-devtools — terminal DevTools for a running RN/Hermes app (via
   session   start [--bodies] [--sockets] [--metro URL] · status · stop · pause · resume
   console   console [--grep RE] [--level error|warn] [--since 2m] [--tail N]
   network   net [--grep RE] [--status '>=400'] [--host H] [--failed] [--since 2m] [--tail N] [--body]
-  sockets   sock on|off|status · sock watch [--compact|--raw] · sock [--pretty] [--grep RE] [--dir up|down]
+  sockets   sock on|off|status · sock watch [--compact|--raw|--all] · sock [--pretty] [--grep RE] [--dir up|down] [--all]
+            (Metro's HMR /hot dev socket is hidden by default; --all shows it)
   eval      eval "<js>"                    run JS in global scope
   inspect   inspect "<expr>" [--depth N]   drill into a live object (getProperties)
   instances instances "<Ctor>"            find live instances (queryObjects)

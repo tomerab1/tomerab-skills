@@ -74,8 +74,13 @@ export function formatFrame(r, { pretty = false, raw = false, C = colors(false) 
   return head + (r.data == null ? '' : String(r.data));
 }
 
-/** Filter frame rows by since/dir/grep flags (shared by query + watch). */
+/** Metro dev-server plumbing (HMR `/hot`, the :8081 dev sockets) — noise, not app traffic. */
+export const isDevSocket = (url) => !!url && (/\/hot(\b|\?)/.test(url) || /:8081(\/|\?|$)/.test(url));
+
+/** Filter frame rows by since/dir/grep flags (shared by query + watch). Metro's HMR/dev
+ *  sockets are hidden unless --all, so you see only the app's own traffic. */
 export function sockFilter(rows, flags, sinceTs) {
+  if (!flags.all) rows = rows.filter(r => !isDevSocket(r.url));
   const since = sinceTs(flags.since); if (since) rows = rows.filter(r => r.t >= since);
   if (flags.dir) { const d = { up: 'up', out: 'up', down: 'down', in: 'down' }[flags.dir] || flags.dir; rows = rows.filter(r => r.dir === d); }
   if (flags.grep) { const re = new RegExp(flags.grep, 'i'); rows = rows.filter(r => re.test(r.data || '') || re.test(r.url || '')); }

@@ -100,6 +100,8 @@ connections made at app launch show both directions within ~20s, no reload neede
 - `sock watch` decodes engine.io/socket.io (`3`→`PONG`, `42["evt",{…}]`→`EVENT "evt" […]`),
   pretty-prints JSON (small payloads stay inline), colorizes, and follows live.
 - Directions: `↑` out · `↓` in · `○` open · `⊙` adopted · `✕` close · `!` error, each with `#id`.
+- **Metro's HMR `/hot` dev socket is hidden by default** (it's dev-server plumbing, not app
+  traffic) — pass `--all` to include it. So a plain `sock watch` shows only the app's sockets.
 
 ## How it works
 `connector.mjs` finds the Hermes/Bridgeless target, opens its `webSocketDebuggerUrl`, enables
