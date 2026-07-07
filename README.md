@@ -212,8 +212,10 @@ Metro's single CDP session and the CLI drives it:
 3. **WebSocket / socket.io tap** — injects a self-upgrading shim that captures
    frames in real time (via a Runtime binding), *adopts* sockets opened before
    the tap, and decodes engine.io/socket.io in a live `sock watch` view
-4. **eval + inspect** — run JS in global scope, drill into a live object
-   (`inspect "<expr>"`, via `getProperties`), or find live instances
+4. **eval + inspect + state** — run JS in global scope, drill into a live object
+   (`inspect "<expr>"`, via `getProperties`), or reach module state global scope
+   can't see (Zustand/Jotai/Context) by walking the React fiber tree: `screen`
+   (current route), `fiber find/prop/grep` (pull a screen's data / find state by value)
 5. **Debugger** — pause-on-exception, source-line breakpoints & logpoints
    (sourcemap-resolved), stepping, and `dbg eval --frame N` for **module/local
    scope** eval that global `eval` can't reach

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { tfmt, pad, shortUrl, sinceTs, statusMatch, humanSize } from './lib/util.mjs';
 import { colors, formatFrame, sockFilter } from './lib/sockfmt.mjs';
+import { findExpr, propExpr, grepExpr, routeExpr } from './lib/fiberwalk.mjs';
 
 const DIR = import.meta.dirname;
 const RUNTIME = path.join(DIR, '.runtime');
@@ -313,6 +314,42 @@ const commands = {
     items.slice(0, 50).forEach((p, i) => console.log(`  ${pad('#' + i, 4)} ${renderRemote(p.value)}`));
     control('/cdp', { method: 'Runtime.releaseObject', params: { objectId: arrId } }).catch(() => {});
   },
+  // React state inspector — reach component props + hook/context state (Zustand/Jotai/Context)
+  // that global `eval` can't see, by walking the fiber tree via __REACT_DEVTOOLS_GLOBAL_HOOK__.
+  async fiber() {
+    const run = async (expr) => { const j = await control('/eval', { expr }); if (j.error) throw new Error(j.error); if (j.result?.exceptionDetails) throw new Error(j.result.exceptionDetails.exception?.description || 'eval error'); return j.result?.result?.value; };
+    const sub = pos[0];
+    try {
+      if (sub === 'find') {
+        const re = pos[1] || (flags.match !== true && flags.match);
+        if (!re) return console.log('usage: fiber find <name-regex>   e.g. fiber find explore');
+        return console.log(JSON.stringify(await run(findExpr(re)), null, 2));
+      }
+      if (sub === 'prop') {
+        const name = pos[1], dotPath = pos.slice(2).join('.').replace(/\.+/g, '.') || '';
+        if (!name) return console.log('usage: fiber prop <name-regex> <prop.path> [--out file.json]\n  e.g. fiber prop ExploreV2BlockRenderer blocks --out explore.json');
+        const v = await run(propExpr(name, dotPath));
+        if (v && typeof v === 'object' && v.err) return console.log('Error:', v.err);
+        const str = typeof v === 'string' ? v : JSON.stringify(v, null, 2);
+        if (flags.out && flags.out !== true) { const f = path.resolve(flags.out); fs.writeFileSync(f, str); return console.log(`saved ${f}  (${humanSize(str.length)}; also on globalThis.__fiber)`); }
+        return console.log(str.length > 20000 ? str.slice(0, 20000) + `\n… (${humanSize(str.length)} total — add --out <file> for all; also on globalThis.__fiber)` : str);
+      }
+      if (sub === 'grep') {
+        const val = pos.slice(1).join(' ') || (flags.value !== true && flags.value);
+        if (!val) return console.log('usage: fiber grep <value>   (find state objects containing a value, e.g. a userId)');
+        return console.log(JSON.stringify(await run(grepExpr(val)), null, 2));
+      }
+      console.log('usage: fiber find <name-regex> | fiber prop <name-regex> <prop.path> [--out f] | fiber grep <value>');
+    } catch (e) { console.log('Error:', e.message); }
+  },
+  async screen() {
+    const j = await control('/eval', { expr: routeExpr() }).catch(e => ({ error: e.message }));
+    if (j.error) return console.log(j.error);
+    const v = j.result?.result?.value;
+    if (!v || v.err) return console.log('Error:', v?.err || 'no result');
+    console.log(`current screen: ${C.tag}${v.screen}${C.reset}`);
+    console.log(`focused route:  ${v.leaf}${Object.keys(v.params || {}).length ? '  params=' + JSON.stringify(v.params) : ''}`);
+  },
   async clear() { for (const f of ['console.jsonl', 'network.jsonl', 'sockets.jsonl', 'sockets.log']) { try { fs.writeFileSync(P(f), ''); } catch {} } console.log('buffers cleared'); },
   async wait() {
     const m = (flags.match && flags.match !== true) ? flags.match : pos.join('|');
@@ -341,6 +378,8 @@ const HELP = `rn-devtools — terminal DevTools for a running RN/Hermes app (via
   eval      eval "<js>"                    run JS in global scope
   inspect   inspect "<expr>" [--depth N]   drill into a live object (getProperties)
   instances instances "<Ctor>"            find live instances (queryObjects)
+  state     fiber find <name-re> · fiber prop <name-re> <prop.path> [--out f] · fiber grep <value>   (React/Zustand/Context state)
+  screen    screen                        current active route/screen (React Navigation)
   debugger  dbg exceptions none|uncaught|all · dbg (status/frames) · dbg eval [--frame N] "<expr>"
             dbg next|step|out|resume · dbg break <file:line> [--cond] · dbg logpoint <file:line> "<expr>" · dbg breaks · dbg unbreak <id>
   profile   profile start · profile stop [out.cpuprofile]

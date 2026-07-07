@@ -49,6 +49,12 @@ node devtools.mjs eval "<js>"                                  # run JS in GLOBA
 node devtools.mjs inspect "<expr>" [--depth N]                 # drill into a live object (getProperties)
 node devtools.mjs instances "<Ctor>"                          # find live instances (queryObjects; see support matrix)
 
+# React state inspector (Zustand / Jotai / Context — not just global scope)
+node devtools.mjs screen                                       # current active route/screen (React Navigation)
+node devtools.mjs fiber find <name-regex>                      # components matching, with prop keys + hook-state shapes
+node devtools.mjs fiber prop <name-regex> <prop.path> [--out f]# extract a prop (e.g. a screen's data) as JSON → file or stdout
+node devtools.mjs fiber grep <value>                          # find state objects containing a value (e.g. a userId)
+
 # debugger
 node devtools.mjs dbg exceptions none|uncaught|all            # pause-on-exception
 node devtools.mjs dbg                                         # status: paused? call frames?
@@ -104,8 +110,13 @@ expect two independent debuggers.
   re-bump DevTools; `resume`/`devtools close` clears it. Closing the DevTools tab can drop the app
   off Metro (target disappears) — relaunch the app (`xcrun simctl launch <sim> <appId>`) to recover.
 - **`eval` runs in GLOBAL scope.** `require('react-native')` and module-scoped vars are not
-  reachable. To read module/local scope, hit a breakpoint or pause-on-exception and use
-  `dbg eval --frame N` (that's `Debugger.evaluateOnCallFrame`, which sees the frame's scope).
+  reachable. Two ways to reach beyond global: (1) hit a breakpoint / pause-on-exception and use
+  `dbg eval --frame N` (`Debugger.evaluateOnCallFrame` — sees the frame's scope); (2) the **`fiber`
+  state inspector**, which walks the React fiber tree via `__REACT_DEVTOOLS_GLOBAL_HOOK__` to reach
+  component props + hook/context state. This app keeps user + screen data in hooks (no Redux /
+  global store), so `fiber grep <userId>` finds the user object, and `fiber prop <Screen> <prop>`
+  pulls a screen's data (e.g. `fiber prop ExploreV2BlockRenderer blocks` → the explore feed).
+  `fiber prop` stashes the result on `globalThis.__fiber` for follow-up `inspect`/`eval`.
 - **`eval` does not await promises** (Hermes ignores CDP `awaitPromise`). Stash the result:
   `eval "somePromise.then(v=>globalThis.__x=v)"` then read `eval "globalThis.__x"`.
 - **Console history is replayed** by Metro on attach. Use `--since` to focus the repro window.
