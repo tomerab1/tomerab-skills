@@ -29,9 +29,11 @@ App at work: `io.singit.app` (Expo / expo-router, Hermes, Bridgeless/fusebox).
 ```
 # session
 node devtools.mjs start [--bodies] [--sockets] [--metro URL]   # attach + begin capturing
-node devtools.mjs status                                       # connection, counts, paused?, session-conflict note
+node devtools.mjs status                                       # connection, counts, paused?, mux clients
 node devtools.mjs stop
 node devtools.mjs pause | resume                               # detach to free the session for RN DevTools, then reclaim
+node devtools.mjs devtools share                               # open RN DevTools that SHARES this session (view + drive at once)
+node devtools.mjs devtools open | close                        # exclusive hand-off to DevTools / reclaim the session
 
 # console / network
 node devtools.mjs console [--grep RE] [--level error|warn] [--since 2m] [--tail N]
@@ -78,11 +80,29 @@ CDP support varies by RN version / New-Architecture state. On the current `io.si
 - ❌ **Page** domain — no programmatic reload (the socket tap adopts pre-existing sockets, so a
   reload isn't needed for capture)
 
+## Sharing the session with graphical DevTools (multiplexer)
+The RN/fusebox inspector serves ONE debugger client per target. Rather than fight over it, the
+connector *is* that client and **multiplexes**: it runs a CDP proxy WebSocket server at
+`ws://127.0.0.1:<controlPort>/inspector`, and `devtools share` opens React Native DevTools
+pointed at that proxy instead of Metro. Then:
+- every upstream event (Console/Network/Log/Debugger) is **broadcast** to all DevTools frontends
+  *and* our own capture — so you view Console/Network in the tab while the terminal keeps driving;
+- each side's commands are **id-remapped** onto the one upstream so replies route back correctly.
+- The proxy is a zero-dep RFC6455 server (`lib/wsserver.mjs`).
+
+**Modes:** `devtools share` = coexist (view + drive). `devtools open` = hand the raw session to
+DevTools exclusively (connector detaches until `devtools close`). `devtools open` uses Metro's
+`POST /open-debugger?target=<id>` — only the `target` param (passing `appId` 404s on Bridgeless,
+whose page title isn't the legacy synthetic one the handler matches).
+
+**The one limit is physics, not the proxy:** there is one JS VM, so a breakpoint/pause halts it
+for *both* sides. Fine for the common case (viewing logs/network while driving); just don't
+expect two independent debuggers.
+
 ## Hard-won constraints (important)
-- **Single debugger client.** The RN/fusebox inspector serves ONE session, and this connector
-  holds it — so React Native DevTools / Chrome `chrome://inspect` will say "already open" and
-  can't attach. To use them: `node devtools.mjs pause` (detaches, keeps buffers + capture
-  intent), do your DevTools thing, then `node devtools.mjs resume`. `status` shows the note.
+- **`devtools open`'s hand-off:** `pause` sets a handoff flag so the connector won't reconnect and
+  re-bump DevTools; `resume`/`devtools close` clears it. Closing the DevTools tab can drop the app
+  off Metro (target disappears) — relaunch the app (`xcrun simctl launch <sim> <appId>`) to recover.
 - **`eval` runs in GLOBAL scope.** `require('react-native')` and module-scoped vars are not
   reachable. To read module/local scope, hit a breakpoint or pause-on-exception and use
   `dbg eval --frame N` (that's `Debugger.evaluateOnCallFrame`, which sees the frame's scope).

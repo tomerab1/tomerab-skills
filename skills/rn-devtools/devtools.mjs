@@ -98,8 +98,9 @@ const commands = {
     console.log(`captured:   ${st.consoleCount} console · ${st.networkCount} network · ${st.socketCount || 0} socket${st.capturingBodies ? ' (bodies on)' : ''}`);
     console.log(`sockets:    ${st.capturingSockets ? `capturing (${st.socketPush ? 'real-time push' : 'polled'})` : 'off'}`);
     console.log(`debugger:   pause-on-exception=${st.exceptionsMode}${st.paused ? `  ·  ${C.tag}PAUSED (${st.paused.reason})${C.reset}` : ''}`);
+    if (st.devtoolsClients) console.log(`mux:        ${C.tag}${st.devtoolsClients} graphical DevTools client(s) sharing this session${C.reset}`);
     console.log(`last event: ${st.lastEventTs ? tfmt(st.lastEventTs) + ' (' + Math.round((Date.now() - st.lastEventTs) / 1000) + 's ago)' : 'none yet'}`);
-    console.log(C.dim + 'note: this connector holds the app’s single CDP session — RN DevTools / chrome://inspect are locked out.\n      run `pause` to free it, `resume` to reclaim.' + C.reset);
+    console.log(C.dim + 'note: `devtools share` opens RN DevTools that SHARES this session (view + drive at once);\n      `devtools open` hands it over exclusively; `devtools close` reclaims it.' + C.reset);
   },
   async console() {
     let rows = readLines(P('console.jsonl'));
@@ -177,6 +178,40 @@ const commands = {
   },
   async pause() { const j = await control('/pause', {}).catch(e => ({ error: e.message })); if (j.error) return console.log(j.error); console.log('detached — the app’s CDP session is now free for RN DevTools / chrome://inspect.\nreclaim with: node devtools.mjs resume'); },
   async resume() { const j = await control('/resume', {}).catch(e => ({ error: e.message })); if (j.error) return console.log(j.error); console.log('re-attaching… give it ~1s, then: node devtools.mjs status'); },
+  // Open React Native DevTools, handled end-to-end (no manual open-debugger fiddling).
+  //   devtools share  → multiplexed: DevTools shares our session; I keep driving from the terminal.
+  //   devtools open   → exclusive: hand the raw session to DevTools (I detach until `devtools close`).
+  //   devtools close  → reclaim the session for the terminal.
+  async devtools() {
+    const sub = pos[0] || 'share';
+    const metroPort = (() => { try { return new URL(readState()?.metro || META_URL).port || '8081'; } catch { return '8081'; } })();
+    if (sub === 'close' || sub === 'reclaim') {
+      const j = await control('/resume', {}).catch(e => ({ error: e.message }));
+      return console.log(j.error ? j.error : 'session reclaimed — connector re-attaching (any DevTools tab will disconnect; that’s expected).');
+    }
+    const t = await discover().catch(() => null);
+    if (!t) return console.log('no debuggable target — is the app foregrounded on the simulator?');
+    if (sub === 'open') {
+      await control('/pause', {}).catch(() => {});
+      await sleep(400);
+      const code = await fetch(`http://localhost:${metroPort}/open-debugger?target=${encodeURIComponent(t.id)}`, { method: 'POST' }).then(r => r.status).catch(e => e.message);
+      return console.log(code === 200
+        ? 'opened React Native DevTools (exclusive) — our connector detached.\nreclaim the session with: node devtools.mjs devtools close'
+        : 'open-debugger failed: ' + code);
+    }
+    // share (multiplex): connector stays attached; point DevTools at our proxy (/inspector)
+    const st = readState();
+    if (st?.handoff) { await control('/resume', {}); await sleep(1300); }
+    const port = st?.controlPort || 8099;
+    const url = `http://localhost:${metroPort}/debugger-frontend/rn_fusebox.html?ws=localhost%3A${port}%2Finspector&unstable_enableNetworkPanel=true`;
+    const child = spawn('open', ['-a', 'Google Chrome', url], { stdio: 'ignore' });
+    child.on('error', () => { const c2 = spawn('open', [url], { stdio: 'ignore' }); c2.on('error', () => {}); c2.unref(); });
+    child.unref();
+    console.log('opened RN DevTools in MULTIPLEXED mode — it shares our single session via the connector’s proxy.');
+    console.log('→ you get Console/Network/Sources in the tab; I keep driving from the terminal, both live at once.');
+    console.log('  (one physics limit: a breakpoint/pause halts the JS VM for both sides.)');
+    console.log('  url: ' + url);
+  },
   async cdp() {
     const method = pos[0]; if (!method) return console.log('usage: cdp <Domain.method> [json-params]');
     let params = {}; const raw = pos.slice(1).join(' ') || (flags.params !== true && flags.params);
@@ -298,6 +333,7 @@ const commands = {
 const HELP = `rn-devtools — terminal DevTools for a running RN/Hermes app (via Metro's CDP session)
 
   session   start [--bodies] [--sockets] [--metro URL] · status · stop · pause · resume
+  devtools  devtools share (graphical DevTools + terminal at once, multiplexed) · devtools open (exclusive) · devtools close
   console   console [--grep RE] [--level error|warn] [--since 2m] [--tail N]
   network   net [--grep RE] [--status '>=400'] [--host H] [--failed] [--since 2m] [--tail N] [--body]
   sockets   sock on|off|status · sock watch [--compact|--raw|--all] · sock [--pretty] [--grep RE] [--dir up|down] [--all]

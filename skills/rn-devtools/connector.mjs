@@ -11,6 +11,7 @@ import { makeShim, DRAIN, TEARDOWN, TAP_STATUS } from './lib/shim.mjs';
 import { tfmt, shortUrl } from './lib/util.mjs';
 import { DIRSYM } from './lib/sockfmt.mjs';
 import { loadSourceMap, resolveToGenerated } from './lib/sourcemap.mjs';
+import { attachWSServer } from './lib/wsserver.mjs';
 
 const RUNTIME = path.join(import.meta.dirname, '.runtime');
 fs.mkdirSync(RUNTIME, { recursive: true });
@@ -28,7 +29,7 @@ const MAX_LINES = 20000;
 const prior = (() => { try { return JSON.parse(fs.readFileSync(STATE, 'utf8')); } catch { return {}; } })();
 const state = {
   connected: false, target: null, metro: META_URL, since: Date.now(), pid: process.pid,
-  controlPort: CONTROL_PORT, handoff: false,
+  controlPort: CONTROL_PORT, handoff: false, devtoolsClients: 0,
   consoleCount: 0, networkCount: 0, socketCount: 0, lastEventTs: null,
   capturingBodies: process.env.CAPTURE_BODIES === '1',
   capturingSockets: process.env.CAPTURE_SOCKETS === '1' || !!prior.capturingSockets,
@@ -40,6 +41,8 @@ const state = {
 let ws, idc = 0, reconnectDelay = 1000;
 const pending = new Map();       // network requestId -> partial record
 const replyWaiters = new Map();  // command id -> resolver({result,error})
+const clients = new Set();       // downstream DevTools frontends (CDP multiplexer)
+const muxMap = new Map();        // upstream id -> { client, origId } for routing replies
 const scripts = new Map();       // scriptId -> { url, sourceMapURL }
 const breakpoints = new Map();   // local id -> { kind, file, line, expr, cond, cdpId, resolvedLine }
 let mainScript = null;           // best guess at the JS bundle { url, sourceMapURL }
@@ -193,8 +196,15 @@ async function onPaused(p) {
 // ---- CDP event router -------------------------------------------------------
 function onMessage(ev) {
   let msg; try { msg = JSON.parse(ev.data); } catch { return; }
-  if (msg.id && replyWaiters.has(msg.id)) { replyWaiters.get(msg.id)({ result: msg.result, error: msg.error }); replyWaiters.delete(msg.id); return; }
+  if (msg.id != null) {
+    // Reply: route to the downstream DevTools client that sent it, or an internal waiter.
+    if (muxMap.has(msg.id)) { const m = muxMap.get(msg.id); muxMap.delete(msg.id); if (!m.client.closed) m.client.send(JSON.stringify({ ...msg, id: m.origId })); return; }
+    if (replyWaiters.has(msg.id)) { replyWaiters.get(msg.id)({ result: msg.result, error: msg.error }); replyWaiters.delete(msg.id); return; }
+    return;
+  }
   if (!msg.method) return;
+  // Fan out every event verbatim to all connected DevTools frontends (multiplexer).
+  if (clients.size) { const raw = ev.data; for (const c of clients) if (!c.closed) c.send(raw); }
   state.lastEventTs = Date.now();
   const p = msg.params || {};
   switch (msg.method) {
@@ -289,12 +299,27 @@ const routes = {
   async '/resume'() { state.handoff = false; saveState(); if (!ws || ws.readyState !== 1) connect(); return { ok: true }; },
 };
 
-http.createServer(async (req, res) => {
+const controlServer = http.createServer(async (req, res) => {
   if (req.url === '/ping') return res.end('ok');
   const route = routes[req.url];
   if (req.method === 'POST' && route) { try { reply(res, await route(await readBody(req))); } catch (e) { reply(res, { error: e.message }, 500); } return; }
   res.writeHead(404); res.end();
-}).listen(CONTROL_PORT, '127.0.0.1', () => log('control server on 127.0.0.1:' + CONTROL_PORT))
+});
+// CDP multiplexer: graphical DevTools frontends connect here (ws://…/inspector) and
+// share our single upstream session — no bumping. Their commands are id-remapped
+// onto the upstream; all upstream events are broadcast back (see onMessage).
+attachWSServer(controlServer, '/inspector', (conn) => {
+  clients.add(conn); state.devtoolsClients = clients.size; saveState();
+  log('devtools client connected; total', clients.size);
+  conn.on('message', (str) => {
+    let m; try { m = JSON.parse(str); } catch { return; }
+    if (m.id == null || !ws || ws.readyState !== 1) return;
+    const up = ++idc; muxMap.set(up, { client: conn, origId: m.id });
+    try { ws.send(JSON.stringify({ id: up, method: m.method, params: m.params || {} })); } catch {}
+  });
+  conn.on('close', () => { clients.delete(conn); for (const [k, v] of muxMap) if (v.client === conn) muxMap.delete(k); state.devtoolsClients = clients.size; saveState(); log('devtools client disconnected; total', clients.size); });
+});
+controlServer.listen(CONTROL_PORT, '127.0.0.1', () => log('control server + mux on 127.0.0.1:' + CONTROL_PORT))
   .on('error', (e) => log('control server error:', e.message));
 
 // ---- connection lifecycle ---------------------------------------------------
