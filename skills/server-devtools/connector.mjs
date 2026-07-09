@@ -83,9 +83,17 @@ function sendAndWait(method, params = {}, timeout = 15000) {
     setTimeout(() => { if (replyWaiters.has(id)) { replyWaiters.delete(id); resolve({ error: `${method} timeout` }); } }, timeout);
   });
 }
-// User-facing eval: replMode lets bare `await x` work at top level.
-const runEval = (expression, extra = {}) =>
-  sendAndWait('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, replMode: true, ...extra });
+// User-facing eval. replMode enables bare top-level `await x`, but it BREAKS
+// awaitPromise unwrapping of `(async()=>…)()` IIFEs (returns {} not the value). So try
+// plain first (IIFEs + normal exprs unwrap correctly), and only fall back to replMode
+// when the expression is a bare top-level await (a SyntaxError without replMode).
+async function runEval(expression, extra = {}) {
+  const plain = await sendAndWait('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, ...extra });
+  const ex = plain.result?.exceptionDetails;
+  const isTopLevelAwaitSyntax = ex && /await is only valid|SyntaxError/.test(ex.exception?.description || ex.text || '') && /\bawait\b/.test(expression);
+  if (!isTopLevelAwaitSyntax) return plain;
+  return sendAndWait('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, replMode: true, ...extra });
+}
 // Internal eval: NO replMode — it breaks awaitPromise unwrapping of `(async()=>…)()`
 // IIFEs (returns {} instead of the resolved value). Our injections are all valid
 // expressions, so they never need replMode's top-level-await rewrite.
@@ -145,9 +153,17 @@ async function ensureShim() {
   if (!ok) await injectShim();
 }
 
-// Locate the live Express app (the http.Server request listener) and run a serialized
-// walk against it. Returns whatever `walkFn(app)` returns, or { error }.
+// Locate the live Express app and run a serialized walk against it. Prefers the app the
+// httpIn tap stashed from req.app (reliable — the http.Server's request listener is often
+// an anonymous wrapper closure); falls back to scanning http.Server request listeners.
 async function withExpressApp(walkFnSource) {
+  // fast path: the tap stashed req.app
+  const stashed = await sendAndWait('Runtime.evaluate', {
+    expression: `(function(){var a=globalThis.__srvdt&&globalThis.__srvdt.expressApp;if(a&&((a._router&&a._router.stack)||(a.router&&a.router.stack))){try{return {ok:true,value:(${walkFnSource})(a)};}catch(e){return {error:String(e&&e.message||e)};}}return null;})()`,
+    returnByValue: true,
+  });
+  const sv = stashed.result?.result?.value;
+  if (sv) return sv;
   const proto = await sendAndWait('Runtime.evaluate', { expression: `process.getBuiltinModule('node:http').Server.prototype`, returnByValue: false });
   const protoId = proto.result?.result?.objectId;
   if (!protoId) return { error: 'could not get http.Server.prototype: ' + (errStr(proto.error) || '?') };
@@ -178,10 +194,14 @@ async function withExpressApp(walkFnSource) {
   return call.result?.result?.value || { error: 'no result' };
 }
 
+// Module access from inspector eval. Dynamic import() is unavailable ("A dynamic import
+// callback was not specified" on this Node build), so we use createRequire, which is
+// synchronous and returns the SAME singleton the app already loaded.
+const REQ = `process.getBuiltinModule("node:module").createRequire(process.cwd()+"/package.json")`;
+
 async function attachMongoose() {
-  const expr = `(async()=>{try{
-    const p='file://'+process.cwd()+'/node_modules/mongoose/index.js';
-    const m=(await import(p)).default||(await import(p));
+  const expr = `(function(){try{
+    var m=${REQ}("mongoose"); m=m&&m.default?m.default:m;
     return globalThis.__srvdt.attachMongoose(m);
   }catch(e){return 'attach-error: '+String(e&&e.message||e)}})()`;
   const res = await evalValue(expr);
@@ -193,8 +213,8 @@ async function attachSocketIO() {
   // Get the Server prototype from the app's own socket.io, then find the live
   // instance via queryObjects and attach to it (works with zero app cooperation).
   const proto = await sendAndWait('Runtime.evaluate', {
-    expression: `(async()=>{const p='file://'+process.cwd()+'/node_modules/socket.io/dist/index.js';const m=await import(p);return (m.Server||m.default.Server).prototype})()`,
-    awaitPromise: true, returnByValue: false,
+    expression: `(function(){var s=${REQ}("socket.io");return (s.Server||s.default&&s.default.Server).prototype})()`,
+    returnByValue: false,
   });
   const protoId = proto.result?.result?.objectId;
   if (!protoId) throw new Error('could not resolve socket.io Server.prototype: ' + (proto.result?.exceptionDetails?.exception?.description || proto.error || '?'));
@@ -381,7 +401,8 @@ function readBody(req) { return new Promise((res) => { let b = ''; req.on('data'
 function reply(res, obj, code = 200) { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); }
 
 // routes exempt from the guard (introspection / session management only)
-const OPEN_ROUTES = new Set(['/state', '/pause', '/resume']);
+const OPEN_ROUTES = new Set(['/state', '/pause', '/resume', '/teardown']);
+const OPEN_TEARDOWN = '/teardown';
 // route+body → mutating classification for the non-dev read-only rule
 const isMutating = (url, body) =>
   (url === '/sock' && body.action === 'emit') ? 'sock emit' : null;
@@ -529,6 +550,13 @@ const routes = {
   },
   async '/pause'() { state.handoff = true; saveState(); if (ws && ws.readyState === 1) ws.close(); return { ok: true, detached: true }; },
   async '/resume'() { state.handoff = false; saveState(); if (!ws || ws.readyState !== 1) connect(); return { ok: true }; },
+  async '/teardown'() {
+    // remove all injected instrumentation from the server (restore stdout, unpatch
+    // sockets/mongoose, clear watches/wraps) — called by the CLI before `stop`.
+    if (!state.connected || guarded()) return { ok: true, note: 'nothing injected' };
+    const r = await evalValue('globalThis.__srvdt ? globalThis.__srvdt.teardown() : "no-shim"').catch((e) => 'err:' + e.message);
+    return { ok: true, result: r };
+  },
 };
 
 const controlServer = http.createServer(async (req, res) => {
@@ -590,7 +618,7 @@ async function classifyAttached(pid) {
   let cls = classifyEnv({ dopplerConfig: sig.dc, dopplerEnvironment: sig.de, nodeEnv: sig.ne });
   if (!cls.allowed && cls.env === 'unknown') {
     // last signal: mongo connection host (host only — never the connection string)
-    const host = await evalValue(`(async()=>{try{const p='file://'+process.cwd()+'/node_modules/mongoose/index.js';const m=(await import(p)).default;return (m&&m.connection&&m.connection.host)||null}catch(e){return null}})()`).catch(() => null);
+    const host = await evalValue(`(function(){try{var m=${REQ}("mongoose");m=m&&m.default?m.default:m;return (m&&m.connection&&m.connection.host)||null}catch(e){return null}})()`).catch(() => null);
     if (host) cls = classifyEnv({ mongoHost: host });
   }
   return { ...cls, approved: !cls.allowed && ALLOW_ENV === cls.env };
@@ -643,5 +671,8 @@ async function connect() {
 
 process.on('SIGTERM', () => { saveState(); process.exit(0); });
 process.on('SIGINT', () => { saveState(); process.exit(0); });
+// fresh session: truncate streams so record ids (#r/#q) are clean and don't collide with
+// a previous connector run. Only runs at real process startup, never on nodemon reconnect.
+for (const f of [CONSOLE, NET, SOCK, DB, EVENTS]) { try { fs.writeFileSync(f, ''); } catch {} }
 saveState();
 connect();

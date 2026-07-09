@@ -113,8 +113,10 @@ const commands = {
   },
   async stop() {
     const pid = readPid();
-    if (isAlive(pid)) { process.kill(pid, 'SIGTERM'); console.log(`stopped connector (pid ${pid})`); }
-    else console.log('connector not running');
+    if (!isAlive(pid)) return console.log('connector not running');
+    if (!flags['keep-taps']) { await control('/teardown', {}).catch(() => {}); } // restore the server unless asked to leave taps in place
+    process.kill(pid, 'SIGTERM');
+    console.log(`stopped connector (pid ${pid})${flags['keep-taps'] ? ' (taps left in the server)' : ' (server instrumentation removed)'}`);
   },
   async status() {
     const st = readState(); const alive = isAlive();

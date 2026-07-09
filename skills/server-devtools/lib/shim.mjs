@@ -20,7 +20,9 @@
 // Delivery: real-time push via a Runtime binding when the connector registered one,
 // else a bounded ring buffer drained on an interval. Versioned + self-upgrading.
 
-export const SHIM_VERSION = 1;
+// Bump on ANY change to the injected code below — the self-upgrade is version-gated, so
+// an unchanged version re-injects as `already@N` and your edit won't take effect.
+export const SHIM_VERSION = 3;
 
 export function installServerShim(cfg) {
   try {
@@ -94,6 +96,10 @@ export function installServerShim(cfg) {
           try {
             const req = msg && msg.request, res = msg && msg.response;
             if (!req) return;
+            // stash the Express app the first time we see one — the http.Server's request
+            // listener is often an anonymous wrapper closure, so this is how `routes`
+            // reaches the live app without cooperation.
+            if (req.app && !tap.expressApp) tap.expressApp = req.app;
             const t0 = starts.get(req);
             const host = (req.headers && req.headers.host) || 'localhost';
             const route = req.route && req.route.path ? (req.baseUrl || '') + req.route.path : undefined;
@@ -159,6 +165,8 @@ export function installServerShim(cfg) {
       tap.mongoose = mongoose;
       const pendingExec = new Map(); // "coll:method" -> count of in-flight Query/Aggregate execs
       if (typeof mongoose.set === 'function') {
+        let prevDebug = false; try { prevDebug = mongoose.get ? mongoose.get('debug') : false; } catch (e) {}
+        tap._restores.push(() => { try { mongoose.set('debug', prevDebug); } catch (e) {} });
         mongoose.set('debug', function (coll, method) {
           try {
             if (pendingExec.get(coll + ':' + method)) return; // timed exec record covers it

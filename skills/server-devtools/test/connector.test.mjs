@@ -70,9 +70,13 @@ test('attach via SIGUSR1 + guard(dev) + eval + await + tap + capture + restart r
   const ev = await control(controlPort, '/eval', { expr: 'globalThis.__answer' });
   assert.equal(ev.result?.result?.value, 42, JSON.stringify(ev));
 
-  // await works (V8 honors awaitPromise + replMode)
+  // await works (V8 honors awaitPromise + replMode fallback for bare top-level await)
   const aw = await control(controlPort, '/eval', { expr: 'await Promise.resolve(6 * 7)' });
   assert.equal(aw.result?.result?.value, 42, JSON.stringify(aw));
+
+  // async-IIFE also unwraps (regression: replMode broke this, returning {} not the value)
+  const iife = await control(controlPort, '/eval', { expr: '(async()=>{ return 6 * 7 })()' });
+  assert.equal(iife.result?.result?.value, 42, JSON.stringify(iife));
 
   // console capture: fixture ticks console.log every 500ms
   await waitFor(() => readLines(dir, 'console.jsonl').some((r) => /tick/.test(r.text)) || null, 'console captured');
