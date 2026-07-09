@@ -13,6 +13,7 @@ import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { makeServerShim, SHIM_VERSION } from './lib/shim.mjs';
 import { classifyEnv, gate } from './lib/guard.mjs';
+import { collectRoutes } from './lib/routewalk.mjs';
 import { attachWSServer } from './lib/wsserver.mjs';
 
 const RUNTIME = process.env.SRVDT_DIR || path.join(import.meta.dirname, '.runtime');
@@ -140,6 +141,39 @@ async function ensureShim() {
   if (!ok) await injectShim();
 }
 
+// Locate the live Express app (the http.Server request listener) and run a serialized
+// walk against it. Returns whatever `walkFn(app)` returns, or { error }.
+async function withExpressApp(walkFnSource) {
+  const proto = await sendAndWait('Runtime.evaluate', { expression: `process.getBuiltinModule('node:http').Server.prototype`, returnByValue: false });
+  const protoId = proto.result?.result?.objectId;
+  if (!protoId) return { error: 'could not get http.Server.prototype: ' + (errStr(proto.error) || '?') };
+  const q = await sendAndWait('Runtime.queryObjects', { prototypeObjectId: protoId });
+  sendAndWait('Runtime.releaseObject', { objectId: protoId }).catch(() => {});
+  const arrId = q.result?.objects?.objectId;
+  if (q.error || !arrId) return { error: 'queryObjects(http.Server) failed: ' + (errStr(q.error) || 'no result') };
+  const call = await sendAndWait('Runtime.callFunctionOn', {
+    objectId: arrId, returnByValue: true,
+    functionDeclaration: `function(){
+      var walk=${walkFnSource};
+      for(var i=0;i<this.length;i++){
+        var srv=this[i];
+        var ls=(srv&&srv._events&&srv._events.request)||null;
+        var cands=Array.isArray(ls)?ls:[ls];
+        for(var j=0;j<cands.length;j++){
+          var app=cands[j];
+          if(app&&(( app._router&&app._router.stack)||(app.router&&app.router.stack))){
+            try{return {ok:true, value: walk(app)};}catch(e){return {error:String(e&&e.message||e)};}
+          }
+        }
+      }
+      return {error:'no Express app found on any live http.Server (is this an Express app?)'};
+    }`,
+  });
+  sendAndWait('Runtime.releaseObject', { objectId: arrId }).catch(() => {});
+  if (call.error) return { error: errStr(call.error) };
+  return call.result?.result?.value || { error: 'no result' };
+}
+
 async function attachMongoose() {
   const expr = `(async()=>{try{
     const p='file://'+process.cwd()+'/node_modules/mongoose/index.js';
@@ -225,6 +259,43 @@ async function setBreak({ file, line, cond, logExpr }) {
   return { id, resolvedLine: resolved ? resolved.lineNumber + 1 : null, pendingScript: !s };
 }
 function bpByCdpId(cdpId) { for (const [, bp] of breakpoints) if (bp.cdpId === cdpId) return bp; return null; }
+
+// Set a breakpoint on a route's handler function by METHOD + path. A single injected
+// walk (self-contained — no cross-scope refs) locates the route's last handler, stashes
+// it on globalThis.__srvdt_breakFn, and returns its name; then we resolve its source
+// location from the function's [[FunctionLocation]] and break on its first line.
+async function setBreakRoute(method, routePath) {
+  const WANT = JSON.stringify(routePath), M = JSON.stringify(method.toUpperCase());
+  const fnRef = await withExpressApp(`function(app){
+    var walk=function(stack,base){for(var i=0;i<(stack||[]).length;i++){var l=stack[i];
+      if(l.route){var mm=Object.keys(l.route.methods||{}).map(function(m){return m.toUpperCase()});
+        var p=base+l.route.path; var pn=p.length>1?p.replace(/\\/$/,''):p; var wn=${WANT}.length>1?${WANT}.replace(/\\/$/,''):${WANT};
+        if(pn===wn&&mm.indexOf(${M})!==-1){var st=l.route.stack||[];var last=st[st.length-1]&&st[st.length-1].handle;if(last)return last;}}
+      else if(l.name==='router'&&l.handle&&l.handle.stack){var mp='';try{mp=l.regexp&&!l.regexp.fast_slash?l.regexp.source.replace('^','').replace('\\\\/?(?=\\\\/|$)','').replace(/\\$$/,'').replace(/\\(\\?=[^)]*\\)/g,'').replace(/\\\\\\//g,'/').replace(/\\/$/,''):''}catch(e){} if(mp==='/')mp=''; var r=walk(l.handle.stack,base+mp); if(r)return r;}}
+      return null;};
+    var fn=walk((app._router&&app._router.stack)||(app.router&&app.router.stack),'');
+    if(!fn)return {error:'no route matches ${method} ${routePath} (see routes)'};
+    globalThis.__srvdt_breakFn=fn; return {name: fn.name || 'anonymous'};}`);
+  if (fnRef.error) throw new Error(fnRef.error);
+  if (fnRef.value && fnRef.value.error) throw new Error(fnRef.value.error);
+  const hName = fnRef.value?.name || 'anonymous';
+  // read the handler function's [[FunctionLocation]] internal property via CDP
+  const objEval = await sendAndWait('Runtime.evaluate', { expression: 'globalThis.__srvdt_breakFn', returnByValue: false });
+  const objectId = objEval.result?.result?.objectId;
+  if (!objectId) throw new Error('could not reference handler function');
+  const internal = await sendAndWait('Runtime.getProperties', { objectId, ownProperties: false, generatePreview: false });
+  sendAndWait('Runtime.releaseObject', { objectId }).catch(() => {});
+  const funcLoc = (internal.result?.internalProperties || []).find((p) => p.name === '[[FunctionLocation]]');
+  const v = funcLoc?.value?.value;
+  if (!v) throw new Error('handler source location unavailable (bundled/native?) — use `dbg break <file:line>` instead');
+  const r = await sendAndWait('Debugger.setBreakpoint', { location: { scriptId: v.scriptId, lineNumber: v.lineNumber, columnNumber: v.columnNumber } });
+  if (r.error) throw new Error(errStr(r.error));
+  const id = ++bpSeq;
+  const sc = scripts.get(v.scriptId);
+  const file = sc ? (sc.url || '').replace('file://', '').split('/').slice(-2).join('/') : '?';
+  breakpoints.set(id, { kind: 'break', file, line: (v.lineNumber ?? 0) + 1, route: `${method} ${routePath}`, handler: hName, cdpId: r.result?.breakpointId, resolvedLine: (v.lineNumber ?? 0) + 1 });
+  return { id, file, line: (v.lineNumber ?? 0) + 1, handler: hName };
+}
 async function onPaused(p) {
   const frames = (p.callFrames || []).map((f, i) => ({
     i, id: f.callFrameId, fn: f.functionName || '(anonymous)',
@@ -318,6 +389,10 @@ const routes = {
     return { ...state, shim, breakpoints: [...breakpoints].map(([id, b]) => ({ id, ...b })) };
   },
   async '/eval'(body) { const r = await runEval(body.expr, body.opts || {}); return r.error ? { error: errStr(r.error) } : { result: r.result }; },
+  async '/routes'() {
+    const v = await withExpressApp(collectRoutes.toString());
+    return v.error ? { error: v.error } : { ok: true, routes: v.value };
+  },
   async '/cdp'(body) { const r = await sendAndWait(body.method, body.params || {}, body.timeout || 15000); return r.error ? { error: errStr(r.error), result: r.result } : { result: r.result }; },
   async '/tap'(body) {
     const { name, action } = body;
@@ -403,6 +478,7 @@ const routes = {
       return r.error ? { error: errStr(r.error) } : { result: r.result };
     }
     if (a === 'break' || a === 'logpoint') { try { return { ok: true, ...(await setBreak({ file: body.file, line: body.line, cond: body.cond, logExpr: a === 'logpoint' ? body.expr : null })) }; } catch (e) { return { error: e.message }; } }
+    if (a === 'breakRoute') { try { return { ok: true, ...(await setBreakRoute(body.method, body.path)) }; } catch (e) { return { error: e.message }; } }
     if (a === 'unbreak') { const bp = breakpoints.get(+body.id); if (!bp) return { error: 'no such breakpoint' }; if (bp.cdpId) await sendAndWait('Debugger.removeBreakpoint', { breakpointId: bp.cdpId }); breakpoints.delete(+body.id); return { ok: true }; }
     return { error: 'unknown dbg action' };
   },
