@@ -39,7 +39,8 @@ const state = {
   counts: { console: 0, net: 0, sock: 0, db: 0, events: 0 },
   lastEventTs: null, socketPush: false, networkDomain: false,
   capturingBodies: process.env.CAPTURE_BODIES === '1' || !!prior.capturingBodies,
-  taps: prior.taps || {},                               // { tee: true, httpIn: true, httpOut: true }
+  // default DevTools experience on first run: logs + HTTP both ways; prior intent wins after that
+  taps: prior.taps || { tee: {}, httpIn: {}, httpOut: {} },
   dbAttached: !!prior.dbAttached, sockAttached: !!prior.sockAttached,
   wraps: prior.wraps || [],                             // [{ expr, label, liveId }]
   watches: prior.watches || [],                         // [{ id, expr, interval }]
@@ -106,8 +107,10 @@ const CH_FILE = { console: [CONSOLE, 'console'], net: [NET, 'net'], sock: [SOCK,
 function writeFrame(f) {
   const dst = CH_FILE[f.ch];
   if (!dst) return;
-  append(dst[0], f);
   state.counts[dst[1]]++;
+  if (f.ch === 'net') f.id = 'r' + state.counts.net;   // anchors `req replay r12`
+  if (f.ch === 'db') f.id = 'q' + state.counts.db;     // anchors `db explain q4`
+  append(dst[0], f);
   state.lastEventTs = Date.now();
 }
 let draining = false;
