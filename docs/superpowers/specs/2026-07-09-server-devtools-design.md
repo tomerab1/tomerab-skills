@@ -21,7 +21,10 @@ a full debugger, profiling, and runtime instrumentation.
 
 - **Does not replace, modify, or share files with rn-devtools.** Sibling skill; generic
   lib modules are *copied*, not imported across skill dirs. rn-devtools keeps `:8099`.
-- No production/staging attach. Local dev server only (Betterstack covers prod).
+- No production/staging attach. Local dev server only (Betterstack covers prod). A local
+  process running with a **non-dev doppler config** counts as prod — see Environment guard.
+- **No DB writes, ever, from skill machinery** — all taps are passive observers; `db
+  explain` never applies the operation it explains.
 - No worker process (`worker.js`) support in v1 — only the pid bound to `:1234`.
 - No LLM calls anywhere in the skill (pure Node, on-demand).
 - No MCP server.
@@ -33,6 +36,34 @@ a full debugger, profiling, and runtime instrumentation.
 - Express 4 + tsoa-generated routes, socket.io (+ mongo adapter), mongoose/MongoDB,
   winston (+ logtail transport) + morgan (both write to **stdout**, not `console.*`),
   axios + AWS SDK for outbound HTTP.
+
+## Environment guard (DEV-only, verified via doppler)
+
+The danger case is a **local pid running with a prod doppler config** — a localhost check
+is not enough. On attach, *before injecting anything*, the connector classifies the
+attached process's environment and **fails closed**:
+
+1. **Signals, in order:** `process.env.DOPPLER_CONFIG` / `DOPPLER_ENVIRONMENT` (doppler's
+   injected vars; the server's dev scope is project `server`, config `development`), then
+   `NODE_ENV`, then `mongoose.connection.host` classified as dev/prod cluster (host only —
+   never read or print the connection string/credentials).
+2. **Allowed automatically:** config matching `dev*` (e.g. `development`, personal branch
+   configs). The resolved env is always shown in `status`.
+3. **Anything else — `staging`, `prd`/`production`, or undeterminable — enters `guarded`
+   state:** no shim, no taps, every command refuses with the resolved env and why.
+4. **Explicit user approval to proceed non-dev:** only `start --allow-env <resolved-env>`
+   unlocks it, and SKILL.md instructs the agent it may pass that flag **only after the
+   user explicitly approves in the current conversation** (never inferred, never cached).
+5. **Non-dev approved sessions are read-only:** mutating commands are hard-blocked with no
+   override — `req replay` for non-GET/HEAD, `sock emit`, and `db explain` beyond
+   queryPlanner. SKILL.md additionally forbids state-mutating `eval`/`dbg eval` there.
+
+**No-DB-writes rule (all environments):** the skill's own machinery never writes to the
+DB. Taps observe (`mongoose.set('debug')` is a logger, not an interceptor); `db explain`
+runs read ops with `queryPlanner`/`executionStats` and captured **write** ops in
+`queryPlanner` mode only, which never applies them. The only paths that can cause writes
+are user-driven (`req replay` of a mutating request, `sock emit`, `eval`) — allowed in
+dev, hard-blocked in approved non-dev sessions.
 
 ## Architecture
 
@@ -83,8 +114,9 @@ Verified live during build; the working strategy is recorded in SKILL.md.
 
 ```
 # session
-start [--bodies]            attach (SIGUSR1 if needed) + begin capture
-status | stop | pause | resume
+start [--bodies]            attach (SIGUSR1 if needed) + env guard + begin capture
+start --allow-env <env>     proceed on a non-dev env — ONLY after explicit user approval
+status | stop | pause | resume        (status always shows the resolved doppler env)
 devtools share              Chrome DevTools sharing the session via the mux
 
 # logs
@@ -165,6 +197,13 @@ the build; `probe` records this Node build's CDP support matrix into SKILL.md, p
 skill-specific checks (dynamic-import-in-eval, diagnostics_channel names present, mongoose
 debug hook fires, socket.io patch sees a real app connection, SIGUSR1 attach from a plain
 `npm start`, nodemon-restart re-attach with taps restored).
+
+Environment-guard checks get their own pass:
+- Confirm which `DOPPLER_*` vars the attached process actually carries (a sandboxed
+  `doppler run -- printenv` showed none — the guard's signal order must match reality).
+- Fail-closed test: simulate an unknown env (scrub the signals in a scratch process) and
+  confirm `guarded` state blocks every command with a clear message.
+- Confirm `db explain` of a captured **write** op runs queryPlanner-only and applies nothing.
 
 ## Rollout
 
