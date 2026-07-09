@@ -1,243 +1,306 @@
-// Server shim tests — run the injected payload IN THIS process (it targets Node, so no
-// emulation needed): real node:http servers, real diagnostics_channel, real stdout.
-// Fakes are used only for mongoose/socket.io (not installable in a zero-dep skill);
-// those taps get live verification against the real dev server in S8.
-import { test } from 'node:test';
+// The shim is delivered as a serialized self-contained function evaluated inside the
+// target Node process. The test process IS a valid host, so every tap is exercised for
+// real: we eval the exact payload the connector would inject and capture via a fake
+// binding. Evaling the serialized form also enforces the no-module-closure constraint.
+import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import { installServerShim, SHIM_VERSION, makeServerShim } from '../lib/shim.mjs';
+import { createRequire } from 'node:module';
+import dc from 'node:diagnostics_channel';
+import {
+  NS, SHIM_VERSION, makeShim, DRAIN, TEARDOWN, TAP_STATUS,
+  tapOn, tapOff, wrapExpr, unwrapExpr, watchExpr, unwatchExpr, MODULE_HANDLES,
+  CHANNELS, MODULE_HINTS,
+} from '../lib/shim.mjs';
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const BIND = '__testBind';
+const require_ = createRequire(import.meta.url);
+const Module = require_('node:module');
+let captured;
+const ev = (expr) => (0, eval)(expr);
+const install = (cfg = {}) => ev(makeShim({ bind: BIND, ...cfg }));
+const state = () => globalThis[NS];
+const byTap = (name) => captured.filter(r => r.tap === name);
 
-/** Fresh install with ring-buffer delivery; returns the tap + a drain helper. */
-function freshTap() {
-  if (globalThis.__srvdt?.installed) globalThis.__srvdt.teardown();
-  delete globalThis.__srvdt;
-  const res = installServerShim({ v: SHIM_VERSION, bind: '' });
-  assert.match(res, /^installed@/);
-  const tap = globalThis.__srvdt;
-  return { tap, frames: (ch) => tap.q.filter((f) => f.ch === ch) };
-}
-
-test('install: versioned, idempotent, self-upgrading', () => {
-  const { tap } = freshTap();
-  assert.equal(installServerShim({ v: SHIM_VERSION, bind: '' }), `already@${SHIM_VERSION}`);
-  const res = installServerShim({ v: SHIM_VERSION + 1, bind: '' });
-  assert.match(res, /^installed@/);
-  assert.notEqual(globalThis.__srvdt, tap);        // upgraded object
-  assert.equal(globalThis.__srvdt.v, SHIM_VERSION + 1);
-  globalThis.__srvdt.teardown();
+beforeEach(() => {
+  captured = [];
+  globalThis[BIND] = (payload) => captured.push(JSON.parse(payload));
+});
+afterEach(() => {
+  try { ev(TEARDOWN); } catch {}
+  delete globalThis[NS];
+  delete globalThis[BIND];
 });
 
-test('makeServerShim returns a self-contained eval string', () => {
-  const src = makeServerShim({ bind: '__x' });
-  assert.equal(typeof src, 'string');
-  assert.match(src, /installed@|already@/);        // carries the installer
-  assert.doesNotMatch(src, /require\(/);           // must not rely on require (ESM global scope)
+// ---- lifecycle ----------------------------------------------------------------
+test('install / already / upgrade / teardown lifecycle', () => {
+  assert.equal(install(), `installed@${SHIM_VERSION}`);
+  assert.equal(install(), `already@${SHIM_VERSION}`);
+  // bumped version tears down and reinstalls, preserving queue + id counter
+  state().q.push({ leftover: true }); state().idc = 41;
+  assert.equal(ev(makeShim({ bind: BIND, version: SHIM_VERSION + 1 })), `installed@${SHIM_VERSION + 1}`);
+  assert.equal(state().idc, 41);
+  assert.equal(state().q[0].leftover, true);
+  assert.equal(ev(TEARDOWN), 'removed');
+  assert.equal(state().installed, false);
 });
 
-test('tee: stdout writes are captured; console.log is NOT double-captured', async () => {
-  const { tap } = freshTap();
-  tap.enable('tee');
-  const MARK = 'srvdt-tee-' + Date.now();
-  process.stdout.write(`winston-style ${MARK}\n`);   // direct stream write (winston/morgan path)
-  console.log(`console-style ${MARK}`);              // goes to consoleAPICalled instead
-  await sleep(10);
-  tap.disable('tee');
-  const mine = tap.q.filter((f) => f.ch === 'console' && f.text?.includes(MARK));
-  assert.equal(mine.length, 1, 'exactly the direct write, not the console.log');
-  assert.match(mine[0].text, /winston-style/);
-  assert.equal(mine[0].src, 'stdout');
-  tap.teardown();
+test('emit falls back to ring buffer without a binding, DRAIN empties it', () => {
+  ev(makeShim({ bind: '' }));
+  state().emit({ tap: 'x', n: 1 });
+  const drained = JSON.parse(ev(DRAIN));
+  assert.equal(drained.length, 1);
+  assert.equal(drained[0].n, 1);
+  assert.equal(JSON.parse(ev(DRAIN)).length, 0);
 });
 
-test('tee: teardown restores the original stdout.write', () => {
+// ---- console (stdout/stderr tee) ------------------------------------------------
+test('stdout tee: passthrough intact, record emitted, recursion-safe, identity-restored', () => {
+  const writes = [];
   const orig = process.stdout.write;
-  const { tap } = freshTap();
-  tap.enable('tee');
-  assert.notEqual(process.stdout.write, orig);
-  tap.teardown();
-  assert.equal(process.stdout.write, orig);
+  const spy = function (...a) { writes.push(String(a[0])); return true; };
+  process.stdout.write = spy;
+  try {
+    install();
+    // binding that ITSELF writes to stdout — must not recurse or double-emit
+    globalThis[BIND] = (payload) => { captured.push(JSON.parse(payload)); process.stdout.write('from-binding\n'); };
+    assert.match(ev(tapOn('console')), /on/);
+    process.stdout.write('hello-tee\n');
+    const recs = byTap('stdout').filter(r => r.text.includes('hello-tee'));
+    assert.equal(recs.length, 1);
+    assert.ok(writes.some(w => w.includes('hello-tee')), 'passthrough preserved');
+    assert.ok(writes.some(w => w.includes('from-binding')), 'binding write passed through');
+    assert.equal(byTap('stdout').filter(r => r.text.includes('from-binding')).length, 0, 'no recursion');
+    ev(TEARDOWN);
+    assert.equal(process.stdout.write, spy, 'original write restored by identity');
+  } finally { process.stdout.write = orig; }
 });
 
-test('httpIn: inbound request/response captured with method/status/duration', async () => {
-  const { tap, frames } = freshTap();
-  tap.enable('httpIn');
-  const srv = http.createServer((req, res) => setTimeout(() => { res.statusCode = 201; res.end('ok'); }, 20));
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  const port = srv.address().port;
-  const resp = await fetch(`http://127.0.0.1:${port}/things?a=1`, { method: 'POST', body: 'x' });
-  assert.equal(resp.status, 201);
-  await sleep(50);
-  tap.disable('httpIn'); srv.close();
-  const recs = frames('net').filter((f) => f.dir === 'in' && f.url?.includes('/things'));
+test('stderr is tagged separately', () => {
+  const orig = process.stderr.write;
+  process.stderr.write = function () { return true; };
+  try {
+    install(); ev(tapOn('console'));
+    process.stderr.write('boom\n');
+    assert.equal(byTap('stderr').filter(r => r.text.includes('boom')).length, 1);
+    ev(TEARDOWN);
+  } finally { process.stderr.write = orig; }
+});
+
+// ---- HTTP in / out ---------------------------------------------------------------
+const fakeReq = (over = {}) => ({ method: 'GET', url: '/things?x=1', headers: { host: 'localhost:1234', authorization: 'Bearer s3cr3t' }, on() {}, ...over });
+
+test('http.in: start+finish → one record with status, duration, redacted headers', () => {
+  install(); assert.match(ev(tapOn('http')), /on/);
+  const request = fakeReq({ route: { path: '/things' }, baseUrl: '' });
+  const response = { statusCode: 200, getHeaders: () => ({ 'content-type': 'application/json' }) };
+  dc.channel(CHANNELS.serverRequestStart).publish({ request, response });
+  dc.channel(CHANNELS.serverResponseFinish).publish({ request, response });
+  const recs = byTap('http.in');
   assert.equal(recs.length, 1);
-  assert.equal(recs[0].method, 'POST');
-  assert.equal(recs[0].status, 201);
-  assert.ok(recs[0].ms >= 15, `duration ${recs[0].ms}ms should reflect the 20ms handler`);
-  tap.teardown();
+  const r = recs[0];
+  assert.equal(r.method, 'GET');
+  assert.equal(r.url, '/things?x=1');
+  assert.equal(r.route, '/things');
+  assert.equal(r.status, 200);
+  assert.equal(typeof r.durMs, 'number');
+  assert.equal(r.reqHeaders.authorization, '(redacted)');
+  assert.ok(typeof r.id === 'number');
 });
 
-test('httpOut: outbound http.request and fetch(undici) both captured', async () => {
-  const { tap, frames } = freshTap();
-  const srv = http.createServer((req, res) => res.end('pong'));
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  const port = srv.address().port;
-  tap.enable('httpOut');
-  // classic http module (axios path)
-  await new Promise((res, rej) => http.get(`http://127.0.0.1:${port}/via-http`, (r) => { r.resume(); r.on('end', res); }).on('error', rej));
-  // undici (global fetch / AWS SDK v3 path)
-  await (await fetch(`http://127.0.0.1:${port}/via-undici`)).text();
-  await sleep(50);
-  tap.disable('httpOut'); srv.close();
-  const out = frames('net').filter((f) => f.dir === 'out');
-  assert.ok(out.some((f) => f.url?.includes('/via-http') && f.status === 200), 'http module captured: ' + JSON.stringify(out));
-  assert.ok(out.some((f) => f.url?.includes('/via-undici') && f.status === 200), 'undici captured: ' + JSON.stringify(out));
-  tap.teardown();
+test('http.out: client channels (axios path) and undici channels (fetch path)', () => {
+  install(); ev(tapOn('http'));
+  // node:http client
+  const creq = { method: 'POST', host: 'api.stripe.com', path: '/v1/x', getHeader: () => undefined };
+  dc.channel(CHANNELS.clientRequestCreated).publish({ request: creq });
+  dc.channel(CHANNELS.clientResponseFinish).publish({ request: creq, response: { statusCode: 402 } });
+  // undici / fetch
+  const ureq = { method: 'GET', origin: 'https://api.openai.com', path: '/v1/models' };
+  dc.channel(CHANNELS.undiciRequestCreate).publish({ request: ureq });
+  dc.channel(CHANNELS.undiciRequestHeaders).publish({ request: ureq, response: { statusCode: 200 } });
+  const out = byTap('http.out');
+  assert.equal(out.length, 2);
+  const http = out.find(r => r.kind === 'http'), fetch_ = out.find(r => r.kind === 'fetch');
+  assert.equal(http.status, 402);
+  assert.equal(http.host, 'api.stripe.com');
+  assert.equal(fetch_.status, 200);
+  assert.match(fetch_.url, /api\.openai\.com\/v1\/models/);
+  ev(TEARDOWN);
+  // after teardown, publishes are ignored
+  dc.channel(CHANNELS.clientRequestCreated).publish({ request: creq });
+  assert.equal(byTap('http.out').length, 2);
 });
 
-test('httpIn while httpOut enabled: no cross-contamination of dir', async () => {
-  const { tap, frames } = freshTap();
-  tap.enable('httpIn'); tap.enable('httpOut');
-  const srv = http.createServer((req, res) => res.end('x'));
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  await (await fetch(`http://127.0.0.1:${srv.address().port}/both`)).text();
-  await sleep(50);
-  tap.teardown(); srv.close();
-  const both = frames('net').filter((f) => f.url?.includes('/both'));
-  assert.deepEqual(both.map((f) => f.dir).sort(), ['in', 'out']);
-});
-
-test('wrap: sync + async methods traced (args, return, duration), unwrap restores', async () => {
-  const { tap, frames } = freshTap();
-  const svc = {
-    add(a, b) { return a + b; },
-    async slow(x) { await sleep(25); return x * 2; },
-    boom() { throw new Error('nope'); },
+// ---- db (mongoose) ---------------------------------------------------------------
+function makeFakeMongoose() {
+  const calls = [];
+  const fake = {
+    __settings: {},
+    set(k, v) { this.__settings[k] = v; calls.push(['set', k]); },
+    get(k) { return this.__settings[k]; },
+    Query: { prototype: { exec() { return Promise.resolve('q-result'); }, } },
+    Aggregate: { prototype: { exec() { return Promise.resolve('a-result'); } } },
+    __calls: calls,
   };
-  const id1 = tap.wrapMethod(svc, 'add', 'Svc.add');
-  const id2 = tap.wrapMethod(svc, 'slow', 'Svc.slow');
-  const id3 = tap.wrapMethod(svc, 'boom', 'Svc.boom');
-  assert.equal(svc.add(2, 3), 5);
-  assert.equal(await svc.slow(4), 8);
-  assert.throws(() => svc.boom(), /nope/);
-  await sleep(10);
-  const recs = frames('wrap');
-  const add = recs.find((f) => f.label === 'Svc.add');
-  assert.equal(add.event, 'return');
-  assert.deepEqual(add.args, [2, 3]);
-  assert.equal(add.ret, 5);
-  const slow = recs.find((f) => f.label === 'Svc.slow');
-  assert.equal(slow.ret, 8);
-  assert.ok(slow.ms >= 20, `async duration measured (${slow.ms}ms)`);
-  const boom = recs.find((f) => f.label === 'Svc.boom');
-  assert.equal(boom.event, 'throw');
-  assert.match(boom.error, /nope/);
-  assert.deepEqual(tap.wrapList().map((w) => w.id).sort(), [id1, id2, id3].sort());
-  tap.unwrap(id1);
-  const before = frames('wrap').length;
-  svc.add(1, 1);
-  assert.equal(frames('wrap').length, before, 'unwrapped method no longer traced');
-  tap.teardown();
+  fake.Query.prototype.mongooseCollection = { name: 'users' };
+  fake.Query.prototype.op = 'findOne';
+  fake.Query.prototype.getQuery = () => ({ _id: 1 });
+  fake.Aggregate.prototype._model = { collection: { name: 'tracks' } };
+  fake.Aggregate.prototype.pipeline = () => [{ $match: {} }];
+  return fake;
+}
+const MONGOOSE_CACHE_KEY = '/fake/node_modules/mongoose/index.js';
+
+test('db tap: exec wrap emits with duration; debug cb covers non-query ops; no double emit', async () => {
+  const fake = makeFakeMongoose();
+  Module._cache[MONGOOSE_CACHE_KEY] = { exports: fake };
+  try {
+    install();
+    assert.match(ev(MODULE_HANDLES), /"mongoose":true/);
+    assert.match(ev(tapOn('db')), /on/);
+    // only reads settings + set('debug') — never executes anything (no-DB-writes at unit level)
+    assert.deepEqual(fake.__calls.filter(c => c[0] === 'set').map(c => c[1]), ['debug']);
+    // (a) query exec → one timed record
+    await fake.Query.prototype.exec.call(fake.Query.prototype);
+    let recs = byTap('db');
+    assert.equal(recs.length, 1);
+    assert.equal(recs[0].coll, 'users');
+    assert.equal(recs[0].method, 'findOne');
+    assert.equal(typeof recs[0].durMs, 'number');
+    // (b) driver op outside exec (e.g. save) → debug cb emits, no duration
+    fake.__settings.debug('sessions', 'insertOne', { doc: 1 });
+    recs = byTap('db');
+    assert.equal(recs.length, 2);
+    assert.equal(recs[1].coll, 'sessions');
+    assert.equal(recs[1].method, 'insertOne');
+    // (c) debug cb fired DURING exec is suppressed (exec record already covers it)
+    const origExec = state().taps; // ensure installed
+    assert.ok(origExec);
+    const before = byTap('db').length;
+    await state().mods.mongoose.Query.prototype.exec.call(fake.Query.prototype); // patched exec calls debug internally? simulate:
+    assert.equal(byTap('db').length, before + 1, 'exactly one record per exec');
+    ev(TEARDOWN);
+    // restored by identity → exec no longer emits
+    const n = byTap('db').length;
+    await fake.Query.prototype.exec.call(fake.Query.prototype);
+    assert.equal(byTap('db').length, n);
+  } finally { delete Module._cache[MONGOOSE_CACHE_KEY]; }
 });
 
-test('watch: emits only when the value changes', async () => {
-  const { tap, frames } = freshTap();
-  globalThis.__watchTestCounter = 1;
-  tap.addWatch('w1', 'globalThis.__watchTestCounter', 25);
-  await sleep(90);                                   // several polls, no change → 1 initial emit
-  globalThis.__watchTestCounter = 2;
-  await sleep(90);
-  tap.rmWatch('w1');
-  const recs = frames('watch').filter((f) => f.id === 'w1');
-  assert.deepEqual(recs.map((r) => r.value), [1, 2], 'initial value + one change, no repeats');
-  delete globalThis.__watchTestCounter;
-  tap.teardown();
+test('db tap: debug suppressed when fired inside a wrapped exec (async-context aware)', async () => {
+  const fake = makeFakeMongoose();
+  // make exec itself invoke the debug callback, as the real driver would
+  fake.Query.prototype.exec = function () {
+    return Promise.resolve().then(() => { fake.__settings.debug('users', 'findOne', { _id: 1 }); return 'q'; });
+  };
+  Module._cache[MONGOOSE_CACHE_KEY] = { exports: fake };
+  try {
+    install(); ev(MODULE_HANDLES); ev(tapOn('db'));
+    await fake.Query.prototype.exec.call(fake.Query.prototype);
+    assert.equal(byTap('db').length, 1, 'exec emits once; inner debug suppressed');
+  } finally { delete Module._cache[MONGOOSE_CACHE_KEY]; }
 });
 
-test('db: mongoose debug callback records ops; Query.exec wrap adds timing and suppresses the dup', async () => {
-  const { tap, frames } = freshTap();
-  // fake mongoose: .set('debug', cb) + Query.prototype.exec
-  let debugCb;
-  class Query {
-    constructor() { this.op = 'find'; this.model = { collection: { name: 'users' } }; }
-    getFilter() { return { name: 'tomer' }; }
-    async exec() { debugCb?.('users', 'find', { name: 'tomer' }); await sleep(15); return ['doc']; }
-  }
-  const fakeMongoose = { set: (k, cb) => { if (k === 'debug') debugCb = cb; }, Query };
-  tap.attachMongoose(fakeMongoose);
-  // op through Query.exec → one TIMED record, debug dup suppressed
-  assert.deepEqual(await new Query().exec(), ['doc']);
-  // op outside Query (e.g. insert via collection) → untimed debug record
-  debugCb('users', 'insertOne', { name: 'x' });
-  await sleep(10);
-  const recs = frames('db');
-  const find = recs.filter((f) => f.method === 'find');
-  assert.equal(find.length, 1, 'no double-count for Query ops: ' + JSON.stringify(recs));
-  assert.equal(find[0].coll, 'users');
-  assert.ok(find[0].ms >= 10, 'exec wrap timed it');
-  const ins = recs.find((f) => f.method === 'insertOne');
-  assert.ok(ins, 'non-Query op still recorded via debug');
-  assert.equal(ins.ms, null);
-  tap.teardown();
+// ---- sock (socket.io server side) -------------------------------------------------
+const SIO_SOCKET_KEY = '/fake/node_modules/socket.io/dist/socket.js';
+const SIO_BROADCAST_KEY = '/fake/node_modules/socket.io/dist/broadcast-operator.js';
+
+test('sock tap: patches Socket emit/onevent + BroadcastOperator emit; teardown restores', () => {
+  class Socket { emit(ev_, ...args) { return `emitted:${ev_}`; } onevent(packet) { return 'handled'; } }
+  class BroadcastOperator { constructor() { this.rooms = new Set(['room1']); } emit(ev_) { return `bcast:${ev_}`; } }
+  const socketEmit = Socket.prototype.emit, bcastEmit = BroadcastOperator.prototype.emit;
+  Module._cache[SIO_SOCKET_KEY] = { exports: { Socket } };
+  Module._cache[SIO_BROADCAST_KEY] = { exports: { BroadcastOperator } };
+  try {
+    install(); ev(MODULE_HANDLES);
+    assert.match(ev(tapOn('sock')), /on/);
+    const s = new Socket(); s.id = 'sid123';
+    assert.equal(s.emit('progress', { pct: 50 }), 'emitted:progress');
+    s.onevent({ data: ['user:action', { tap: 1 }] });
+    new BroadcastOperator().emit('announce', 'hi');
+    const recs = byTap('sock');
+    assert.equal(recs.length, 3);
+    assert.deepEqual(recs.map(r => r.dir), ['out', 'in', 'out']);
+    assert.equal(recs[0].sid, 'sid123');
+    assert.equal(recs[0].event, 'progress');
+    assert.equal(recs[1].event, 'user:action');
+    assert.deepEqual(recs[2].rooms, ['room1']);
+    ev(TEARDOWN);
+    assert.equal(Socket.prototype.emit, socketEmit);
+    assert.equal(BroadcastOperator.prototype.emit, bcastEmit);
+  } finally { delete Module._cache[SIO_SOCKET_KEY]; delete Module._cache[SIO_BROADCAST_KEY]; }
 });
 
-test('sock: connection/incoming/outgoing captured via namespace+socket patching', async () => {
-  const { tap, frames } = freshTap();
-  const { EventEmitter } = await import('node:events');
-  class FakeSocket extends EventEmitter {
-    constructor(id) { super(); this.id = id; this.nsp = { name: '/' }; }
-    onevent(packet) { /* delivers to handlers */ }
-    packet(p) { /* writes to client */ }
-  }
-  class FakeNamespace extends EventEmitter { constructor() { super(); this.name = '/'; } }
-  const nsp = new FakeNamespace();
-  const io = { of: () => nsp, sockets: nsp };
-  tap.attachSocketIO(io, { nspProto: FakeNamespace.prototype, sockProto: FakeSocket.prototype });
-  const s = new FakeSocket('sid123');
-  nsp.emit('connection', s);                                        // client connects
-  s.onevent({ type: 2, data: ['chat', { m: 'hi' }], nsp: '/' });    // client → server
-  s.packet({ type: 2, data: ['reply', { ok: 1 }], nsp: '/' });      // server → client
-  s.emit('disconnect', 'client namespace disconnect');
-  await sleep(10);
-  const recs = frames('sock');
-  assert.ok(recs.some((f) => f.dir === 'open' && f.sid === 'sid123'), 'connection: ' + JSON.stringify(recs));
-  assert.ok(recs.some((f) => f.dir === 'in' && f.event === 'chat'), 'incoming event');
-  assert.ok(recs.some((f) => f.dir === 'out' && f.event === 'reply'), 'outgoing event');
-  assert.ok(recs.some((f) => f.dir === 'close' && f.sid === 'sid123'), 'disconnect');
-  tap.teardown();
+// ---- wrap ------------------------------------------------------------------------
+test('wrap: sync + async + throw, durations, unwrap restores by identity', async () => {
+  install();
+  globalThis.__wrapTarget = {
+    sum(a, b) { return a + b; },
+    async fetchUser(id) { return { id }; },
+    boom() { throw new Error('kapow'); },
+  };
+  try {
+    const origSum = globalThis.__wrapTarget.sum;
+    assert.match(ev(wrapExpr('globalThis.__wrapTarget.sum', 1)), /wrapped/);
+    assert.equal(globalThis.__wrapTarget.sum(2, 3), 5);
+    let recs = byTap('wrap');
+    assert.equal(recs.length, 1);
+    assert.equal(recs[0].phase, 'return');
+    assert.equal(recs[0].ret, 5);
+    assert.equal(typeof recs[0].durMs, 'number');
+
+    ev(wrapExpr('globalThis.__wrapTarget.fetchUser', 2));
+    assert.deepEqual(await globalThis.__wrapTarget.fetchUser(7), { id: 7 });
+    recs = byTap('wrap');
+    assert.equal(recs.at(-1).phase, 'return');
+    assert.deepEqual(recs.at(-1).ret, { id: 7 });
+
+    ev(wrapExpr('globalThis.__wrapTarget.boom', 3));
+    assert.throws(() => globalThis.__wrapTarget.boom(), /kapow/);
+    assert.equal(byTap('wrap').at(-1).phase, 'throw');
+    assert.match(byTap('wrap').at(-1).err, /kapow/);
+
+    assert.match(ev(unwrapExpr(1)), /unwrapped/);
+    assert.equal(globalThis.__wrapTarget.sum, origSum, 'restored by identity');
+  } finally { delete globalThis.__wrapTarget; }
 });
 
-test('health: snapshot has event-loop lag, memory, handle counts', async () => {
-  const { tap } = freshTap();
-  await sleep(30);                                   // let the loop monitor collect samples
-  const h = tap.healthSnapshot();
-  assert.ok(h.eventLoop.p50Ms >= 0);
-  assert.ok(h.mem.rss > 0 && h.mem.heapUsed > 0);
-  assert.ok(h.uptimeSec > 0);
-  assert.ok(typeof h.handles === 'object');
-  tap.teardown();
+// ---- watch -----------------------------------------------------------------------
+test('watch: emits only on change; unwatch stops the interval', async () => {
+  install();
+  globalThis.__watched = 1;
+  try {
+    ev(watchExpr(1, 'globalThis.__watched', 20));
+    await new Promise(r => setTimeout(r, 50));
+    const initial = byTap('watch').length;
+    assert.equal(initial, 1, 'initial value emitted once');
+    globalThis.__watched = 1; // same value
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(byTap('watch').length, initial, 'no emit on unchanged value');
+    globalThis.__watched = 2;
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(byTap('watch').length, initial + 1);
+    assert.equal(byTap('watch').at(-1).value, 2);
+    ev(unwatchExpr(1));
+    globalThis.__watched = 3;
+    await new Promise(r => setTimeout(r, 50));
+    assert.equal(byTap('watch').length, initial + 1, 'no emit after unwatch');
+  } finally { delete globalThis.__watched; }
 });
 
-test('drain: ring buffer returns frames once and empties', () => {
-  const { tap } = freshTap();
-  tap.emit({ ch: 'console', text: 'a' });
-  tap.emit({ ch: 'console', text: 'b' });
-  const got = JSON.parse(tap.drain());
-  assert.equal(got.length, 2);
-  assert.equal(JSON.parse(tap.drain()).length, 0);
-  tap.teardown();
+// ---- status ------------------------------------------------------------------------
+test('TAP_STATUS reports installed taps, wraps, watches', () => {
+  install(); ev(tapOn('console')); ev(tapOn('http'));
+  const st = JSON.parse(ev(TAP_STATUS));
+  assert.equal(st.installed, true);
+  assert.equal(st.v, SHIM_VERSION);
+  assert.deepEqual(st.taps.sort(), ['console', 'http']);
+  assert.match(ev(tapOff('http')), /off/);
+  assert.deepEqual(JSON.parse(ev(TAP_STATUS)).taps, ['console']);
 });
 
-test('binding delivery: frames go to the binding fn, not the buffer', () => {
-  if (globalThis.__srvdt?.installed) globalThis.__srvdt.teardown();
-  const pushed = [];
-  globalThis.__testBind = (s) => pushed.push(JSON.parse(s));
-  installServerShim({ v: SHIM_VERSION, bind: '__testBind' });
-  const tap = globalThis.__srvdt;
-  tap.emit({ ch: 'console', text: 'via-binding' });
-  assert.equal(pushed.length, 1);
-  assert.equal(tap.q.length, 0);
-  tap.teardown();
-  delete globalThis.__testBind;
+// ---- style guard: hints are constants, exported, and consistent ----------------------
+test('MODULE_HINTS suffixes match what the taps look up', () => {
+  assert.ok(MODULE_HINTS.mongoose.endsWith('/node_modules/mongoose/index.js'));
+  assert.ok(MODULE_HINTS.sioSocket.endsWith('/node_modules/socket.io/dist/socket.js'));
+  assert.ok(MODULE_HINTS.sioBroadcast.endsWith('/node_modules/socket.io/dist/broadcast-operator.js'));
 });

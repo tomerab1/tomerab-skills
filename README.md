@@ -229,6 +229,41 @@ Zero dependencies (Node 22 built-in `WebSocket`/`fetch`), organized under
 session with graphical DevTools. CDP support varies by RN build; `probe` reports
 the truth for the target at hand.
 
+### server-devtools
+
+The server-side sibling of `rn-devtools`: the same terminal-driven DevTools for
+the running local **Node server** (`~/documents/server` — Express/tsoa,
+socket.io, mongoose, winston/morgan), by attaching to Node's V8 inspector. Own
+daemon + control port (`8098`), so it runs alongside rn-devtools — you can watch
+a socket.io frame leave the server and arrive in the app.
+
+1. **Attach without a restart** — finds the pid on `:1234`, opens the inspector
+   with `SIGUSR1`, and re-attaches transparently across nodemon restarts
+2. **DEV-ONLY, fail-closed** — classifies the process's environment (doppler
+   config → `NODE_ENV` → mongo host) *before injecting anything*; a non-dev or
+   undeterminable env is refused unless started with `--allow-env <env>` (which
+   the agent may pass only after explicit user approval), and such sessions are
+   read-only. The skill never writes to the DB.
+3. **Logs + HTTP + DB + sockets** — one injected shim taps stdout/stderr (so
+   winston/morgan show up), inbound/outbound HTTP (`diagnostics_channel`, covers
+   axios/fetch/AWS), mongoose queries (`db watch`, `db explain` → index vs
+   COLLSCAN), and server-side socket.io (`sock`, `sock rooms`, `sock emit`)
+4. **eval + inspect + instances** — global-scope eval with **working `await`**;
+   `routes` and the live `io` handle are discovered via `queryObjects` (the
+   Express app is hidden inside a socket.io closure)
+5. **Debugger** — pause-on-exception, source-line breakpoints/logpoints,
+   stepping, `dbg eval --frame N`, async call stacks, `dbg break-route`
+6. **wrap** — trace any method's args/return/duration/errors with no code edits;
+   plus `watch "<expr>"` emit-on-change
+7. **Profiling** — CPU (`profile start/stop`, `profile route`), V8 precise
+   `coverage`, heap `snapshot`/`sample`/`diff`, `handles`, `health`
+
+Zero dependencies (Node 22 built-ins), organized under `lib/` with a registry of
+taps that makes adding one a single entry. `stop` restores the server (unpatches
+everything) unless `--keep-shim`. `probe` reports the build's CDP support. One
+build quirk: dynamic `import()` in eval is blocked, so modules are reached via
+`globalThis.__srvdt.mods.*`.
+
 ### whatsapp-kg
 
 Archive **one** WhatsApp group into a local store and distill it into a
@@ -273,6 +308,7 @@ Each skill is invoked from inside Claude Code by name:
 /x-reading
 /pr-review <GitHub PR links>
 /rn-devtools <what to debug in the running RN app>
+/server-devtools <what to debug in the running Node server>
 /whatsapp-kg <ingest | extract | a question about the archived group>
 ```
 

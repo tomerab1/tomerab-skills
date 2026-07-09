@@ -1,4 +1,7 @@
 .runtime/
+test/.tmp-runtime/
 *.cpuprofile
 *.heapsnapshot
 *.heapprofile
+*.cpuprofile.json
+coverage-*.json
