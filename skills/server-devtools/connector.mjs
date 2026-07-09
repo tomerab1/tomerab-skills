@@ -12,7 +12,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { makeServerShim, SHIM_VERSION } from './lib/shim.mjs';
-import { classifyEnv, gate } from './lib/guard.mjs';
+import { classifyEnv, gate, explainMode } from './lib/guard.mjs';
 import { collectRoutes } from './lib/routewalk.mjs';
 import { attachWSServer } from './lib/wsserver.mjs';
 
@@ -83,10 +83,14 @@ function sendAndWait(method, params = {}, timeout = 15000) {
     setTimeout(() => { if (replyWaiters.has(id)) { replyWaiters.delete(id); resolve({ error: `${method} timeout` }); } }, timeout);
   });
 }
+// User-facing eval: replMode lets bare `await x` work at top level.
 const runEval = (expression, extra = {}) =>
   sendAndWait('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, replMode: true, ...extra });
+// Internal eval: NO replMode — it breaks awaitPromise unwrapping of `(async()=>…)()`
+// IIFEs (returns {} instead of the resolved value). Our injections are all valid
+// expressions, so they never need replMode's top-level-await rewrite.
 const evalValue = async (expression) => {
-  const r = await runEval(expression);
+  const r = await sendAndWait('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
   if (r.error) throw new Error(errStr(r.error));
   if (r.result?.exceptionDetails) throw new Error(r.result.exceptionDetails.exception?.description || r.result.exceptionDetails.text || 'eval error');
   return r.result?.result?.value;
@@ -414,7 +418,19 @@ const routes = {
   async '/db'(body) {
     if (body.action === 'on') { try { return { ok: true, result: await attachMongoose() }; } catch (e) { return { error: e.message }; } }
     if (body.action === 'off') { state.dbAttached = false; saveState(); return { ok: true, note: 'db tap intent cleared (restores on next server restart; mongoose debug stays off after re-attach)' }; }
-    return { error: 'unknown db action (on|off)' };
+    if (body.action === 'explain') {
+      // NO DB WRITES: reads get executionStats; writes/unknown get queryPlanner (never applied).
+      const mode = explainMode(body.method);
+      if (!state.guard?.allowed && mode === 'executionStats') return { error: 'executionStats runs the query; refused on non-dev session' };
+      const q = JSON.stringify(body.args ?? {});
+      const expr = `(async()=>{const m=globalThis.__srvdt&&globalThis.__srvdt.mongoose;if(!m)return {error:'db tap not attached (db on)'};
+        try{const c=m.connection.db.collection(${JSON.stringify(body.coll)});const q=${q};
+          if(${JSON.stringify(body.method)}==='aggregate')return await c.aggregate(Array.isArray(q)?q:[q]).explain(${JSON.stringify(mode)});
+          const filter=Array.isArray(q)?q[0]:q;return await c.find(filter||{}).explain(${JSON.stringify(mode)});
+        }catch(e){return {error:String(e&&e.message||e)}}})()`;
+      try { return { ok: true, mode, result: await evalValue(expr) }; } catch (e) { return { error: e.message }; }
+    }
+    return { error: 'unknown db action (on|off|explain)' };
   },
   async '/sock'(body) {
     if (body.action === 'on') { try { return { ok: true, result: await attachSocketIO() }; } catch (e) { return { error: e.message }; } }

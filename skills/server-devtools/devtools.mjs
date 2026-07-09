@@ -5,10 +5,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { tfmt, pad, humanSize, sinceTs, sleep } from './lib/util.mjs';
+import { tfmt, pad, humanSize, sleep } from './lib/util.mjs';
 import { colors } from './lib/sockfmt.mjs';
 import { filterConsole, filterNet, filterDb, fmtConsoleLine, fmtNetLine, fmtDbLine, fmtSockLine, fmtEventLine } from './lib/fmt.mjs';
-import { explainMode } from './lib/guard.mjs';
 import { errorsSummary, curlFromRecord } from './lib/reqtools.mjs';
 
 const DIR = import.meta.dirname;
@@ -172,27 +171,16 @@ const commands = {
     if (sub === 'explain') {
       const rec = readLines('db.jsonl').find((r) => r.id === pos[1]);
       if (!rec) return console.log(`no captured query ${pos[1]} — see ids in \`db\``);
-      const mode = explainMode(rec.method);
-      const st = readState();
-      if (st?.guard && !st.guard.allowed) return console.log('explain is limited on non-dev sessions; refusing executionStats');
-      const expr = `(async()=>{const m=globalThis.__srvdt&&globalThis.__srvdt.mongoose;if(!m)return {error:'db tap not attached (db on)'};
-        const c=m.connection.db.collection(${JSON.stringify(rec.coll)});
-        const q=${JSON.stringify(rec.args ?? {})};
-        try{
-          if(${JSON.stringify(rec.method)}==='aggregate')return await c.aggregate(Array.isArray(q)?q:[q]).explain(${JSON.stringify(mode)});
-          const filter=Array.isArray(q)?q[0]:q;
-          return await c.find(filter||{}).explain(${JSON.stringify(mode)});
-        }catch(e){return {error:String(e&&e.message||e)}}})()`;
-      try {
-        const v = await evalValue(expr);
-        if (v?.error) return console.log('Error:', v.error);
-        const win = v.queryPlanner?.winningPlan || v.stages?.[0]?.$cursor?.queryPlanner?.winningPlan;
-        const stats = v.executionStats;
-        console.log(`${C.tag}${rec.coll}.${rec.method}${C.reset} ${JSON.stringify(rec.args)?.slice(0, 200)}`);
-        console.log(`plan:     ${JSON.stringify(win)?.slice(0, 600)}`);
-        if (stats) console.log(`stats:    ${stats.totalDocsExamined} docs examined · ${stats.totalKeysExamined} keys · ${stats.nReturned} returned · ${stats.executionTimeMillis}ms${stats.totalDocsExamined > 10 * (stats.nReturned || 1) ? `  ${C.error}← check indexes${C.reset}` : ''}`);
-        if (flags.json) console.log(JSON.stringify(v, null, 2));
-      } catch (e) { console.log('Error:', e.message); }
+      const j = await control('/db', { action: 'explain', coll: rec.coll, method: rec.method, args: rec.args });
+      if (j.error) return console.log('Error:', j.error);
+      const v = j.result;
+      if (v?.error) return console.log('Error:', v.error);
+      const win = v.queryPlanner?.winningPlan || v.stages?.[0]?.$cursor?.queryPlanner?.winningPlan;
+      const stats = v.executionStats;
+      console.log(`${C.tag}${rec.coll}.${rec.method}${C.reset} ${JSON.stringify(rec.args)?.slice(0, 200)}  ${C.dim}(${j.mode})${C.reset}`);
+      console.log(`plan:     ${JSON.stringify(win)?.slice(0, 600)}`);
+      if (stats) console.log(`stats:    ${stats.totalDocsExamined} docs examined · ${stats.totalKeysExamined} keys · ${stats.nReturned} returned · ${stats.executionTimeMillis}ms${stats.totalDocsExamined > 10 * (stats.nReturned || 1) ? `  ${C.error}← check indexes${C.reset}` : ''}`);
+      if (flags.json) console.log(JSON.stringify(v, null, 2));
       return;
     }
     const rows = filterDb(readLines('db.jsonl'), { tail: 50, ...flags });
