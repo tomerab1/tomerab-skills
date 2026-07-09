@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const SKILL = path.join(import.meta.dirname, '..');
-const FIXTURE = path.join(import.meta.dirname, 'fixtures', 'fake-server.mjs');
+const FIXTURE = path.join(import.meta.dirname, '..', 'fixtures', 'fake-server.mjs');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let portBase = 21000 + (process.pid % 1000);
